@@ -1,4 +1,4 @@
-# aws-grapher
+# AWS_Grapher
 
 An AI-agent skill (and a plain checklist for people) for drawing **AWS architecture diagrams in draw.io** to one house standard.
 
