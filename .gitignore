@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 *.png
 !docs/*.png
+!templates/*.png
+!examples/*.png

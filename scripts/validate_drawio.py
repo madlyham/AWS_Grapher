@@ -8,6 +8,7 @@ Only the machine-checkable MUST rules are enforced; layout taste is still
 reviewed by eye against the checklist in the standard.
 """
 import argparse
+import html
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -15,8 +16,17 @@ import xml.etree.ElementTree as ET
 PLACEHOLDER_ACCOUNT = "123456789012"
 LINE_GREY = "#545B64"
 LINE_GREEN = "#7AA116"
+CATEGORY_COLOURS = {
+    "#ED7100",  # Compute, Containers
+    "#7AA116",  # Storage, IoT
+    "#C925D1",  # Database, Developer tools
+    "#8C4FFF",  # Networking & Content Delivery, Analytics
+    "#DD344C",  # Security / Identity / Compliance, Front-end, Business apps
+    "#E7157B",  # Application Integration, Management & Governance
+    "#01A88D",  # AI / ML
+}
 ACTOR_SHAPES = {"users", "user", "client"}
-PASS_THROUGH_ICONS = {"waf", "shield"}  # spine hops that may stay unlabelled
+PASS_THROUGH_ICONS = {"waf", "shield"}  # legacy spine hops that may stay unlabelled
 
 
 def _style(cell):
@@ -30,6 +40,11 @@ def _style(cell):
     return out
 
 
+def _strip_html(value):
+    plain = re.sub(r"<[^>]+>", " ", value or "")
+    return html.unescape(plain).strip()
+
+
 def _kind(cell, st):
     if cell.get("edge") == "1":
         return "edge"
@@ -37,7 +52,16 @@ def _kind(cell, st):
         return "root"
     if st.get("shape") == "mxgraph.aws4.group" or "grIcon" in st:
         return "group"
-    return "icon" if "shape" in st else "text"
+    cid = cell.get("id") or ""
+    if cid.startswith("sec-"):
+        return "section"
+    if "shape" in st:
+        return "icon"
+    if (st.get("rounded") == "0"
+            and st.get("fillColor", "").lower() == "none"
+            and st.get("dashed") == "1"):
+        return "section"
+    return "text"
 
 
 def validate_text(text, max_icons=16):
@@ -60,27 +84,50 @@ def validate_text(text, max_icons=16):
                         % (num, PLACEHOLDER_ACCOUNT))
 
     cells = list(root.iter("mxCell"))
-    ids, by_id = set(), {}
+    ids, by_id, kinds = set(), {}, {}
     for c in cells:
         cid = c.get("id")
         if cid in ids:
             errs.append("duplicate id '%s'" % cid)
         ids.add(cid)
         by_id[cid] = c
+        kinds[cid] = _kind(c, _style(c))
 
     order, icons = [], 0
     for c in cells:
         cid = c.get("id")
         st = _style(c)
-        kind = _kind(c, st)
+        kind = kinds[cid]
         order.append((kind, cid))
         geo = c.find("mxGeometry")
 
-        if kind in ("icon", "group", "text") and geo is not None:
-            for axis in ("x", "y"):
+        if kind in ("icon", "group", "section", "text") and geo is not None:
+            axes = ("x", "y", "width", "height") if kind == "section" else ("x", "y")
+            for axis in axes:
                 val = float(geo.get(axis, "0"))
                 if val % 10:
                     errs.append("'%s' %s=%g is off the 10 grid" % (cid, axis, val))
+
+        if kind == "section":
+            if st.get("fillColor", "").lower() != "none":
+                errs.append("section '%s' must use fillColor=none" % cid)
+            if st.get("dashed") != "1":
+                errs.append("section '%s' outline must be dashed (dashed=1)" % cid)
+            if not st.get("dashPattern"):
+                errs.append("section '%s' dashed outline must set dashPattern "
+                            "(use '6 4')" % cid)
+            if st.get("container") != "0":
+                errs.append("section '%s' must set container=0 (visual frame only)" % cid)
+            stroke = st.get("strokeColor", "").upper()
+            font = st.get("fontColor", "").upper()
+            if stroke not in CATEGORY_COLOURS:
+                errs.append("section '%s' strokeColor %s is not an official "
+                            "AWS category colour" % (cid, stroke or "none"))
+            if font != stroke:
+                errs.append("section '%s' fontColor %s must match strokeColor %s"
+                            % (cid, font or "none", stroke or "none"))
+            if not _strip_html(c.get("value")):
+                errs.append("section '%s' has no title label" % cid)
 
         if kind == "icon":
             icons += 1
@@ -96,6 +143,10 @@ def validate_text(text, max_icons=16):
                 if (w, h) != (78, 78):
                     errs.append("'%s' is %gx%g; service icons must be 78x78"
                                 % (cid, w, h))
+                fill = st.get("fillColor", "").upper()
+                if fill not in CATEGORY_COLOURS:
+                    errs.append("'%s' fillColor %s is not an official AWS "
+                                "category colour" % (cid, fill or "none"))
             elif shape.split(".")[-1] in ACTOR_SHAPES:
                 if w != 78 or h not in (76, 78):
                     errs.append("'%s' actor is %gx%g; must be 78 wide (78 tall, "
@@ -109,6 +160,9 @@ def validate_text(text, max_icons=16):
                 ref = c.get(end)
                 if not ref or ref not in by_id:
                     errs.append("edge '%s' %s '%s' does not exist" % (cid, end, ref))
+                elif kinds.get(ref) != "icon":
+                    errs.append("edge '%s' %s '%s' must point to an icon/actor, "
+                                "not a %s" % (cid, end, ref, kinds.get(ref)))
             if st.get("edgeStyle") != "orthogonalEdgeStyle":
                 errs.append("edge '%s' must be orthogonal (edgeStyle="
                             "orthogonalEdgeStyle)" % cid)
@@ -118,9 +172,17 @@ def validate_text(text, max_icons=16):
                             % (cid, colour or "none", LINE_GREY, LINE_GREEN))
             if st.get("strokeWidth") != "2":
                 errs.append("edge '%s' strokeWidth must be 2" % cid)
-            if colour == LINE_GREEN and st.get("dashed") != "1":
+            is_dashed = st.get("dashed") == "1"
+            is_arrowless = st.get("endArrow") == "none"
+            if is_dashed and not st.get("dashPattern"):
+                errs.append("edge '%s' dashed line must set dashPattern "
+                            "(use '8 4')" % cid)
+            if is_arrowless and (not is_dashed or colour != LINE_GREY):
+                errs.append("edge '%s' arrowless attachment (endArrow=none) "
+                            "must be dashed grey (%s)" % (cid, LINE_GREY))
+            if colour == LINE_GREEN and not is_dashed:
                 errs.append("edge '%s' green presigned line must be dashed" % cid)
-            if not (c.get("value") or "").strip():
+            if not _strip_html(c.get("value")):
                 src = by_id.get(c.get("source"))
                 src_icon = _style(src).get("resIcon", "").split(".")[-1] if src is not None else ""
                 if src_icon not in PASS_THROUGH_ICONS:
@@ -131,14 +193,14 @@ def validate_text(text, max_icons=16):
         errs.append("%d icons; limit is %d (split the diagram or pass "
                     "--max-icons for the one overview)" % (icons, max_icons))
 
-    rank = {"group": 0, "edge": 1, "icon": 2, "text": 2}
+    rank = {"group": 0, "section": 1, "edge": 2, "icon": 3, "text": 3}
     worst = -1
     for kind, cid in order:
         if kind not in rank:
             continue
         if rank[kind] < worst:
-            errs.append("draw order broken at '%s': XML must list groups, "
-                        "then edges, then icons" % cid)
+            errs.append("draw order broken at '%s': XML must list outer groups, "
+                        "then section outlines, then edges, then icons" % cid)
             break
         worst = max(worst, rank[kind])
     return errs
